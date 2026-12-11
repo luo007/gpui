@@ -684,6 +684,8 @@ struct WrapScratch {
 
 #[derive(Default)]
 struct LineLayoutCacheState {
+    // 以完成的帧数区分同一字体版本下的缓存索引。
+    completed_frames: u64,
     previous_frame: FrameCache,
     current_frame: FrameCache,
 }
@@ -698,6 +700,7 @@ struct FrameCache {
 
 #[derive(Clone, Default)]
 pub(crate) struct LineLayoutIndex {
+    frame: Option<u64>,
     font_generation: usize,
     lines_index: usize,
     wrapped_lines_index: usize,
@@ -723,6 +726,7 @@ impl LineLayoutCache {
         let state = self.state.borrow();
         let frame = &state.current_frame;
         LineLayoutIndex {
+            frame: Some(state.completed_frames),
             font_generation,
             lines_index: frame.used_lines.len(),
             wrapped_lines_index: frame.used_wrapped_lines.len(),
@@ -737,21 +741,42 @@ impl LineLayoutCache {
             return;
         }
         let mut state = self.state.borrow_mut();
+        let previous_frame_id = state.completed_frames.checked_sub(1);
+        if previous_frame_id.is_none()
+            || range.start.frame != previous_frame_id
+            || range.end.frame != previous_frame_id
+        {
+            return;
+        }
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
+            ..
         } = &mut *state;
 
-        for key in &previous_frame.used_lines[range.start.lines_index..range.end.lines_index] {
+        // 范围只用于保留缓存。回滚预绘制等操作可能缩短已记录的列表；
+        // 任一范围失效时丢弃本次复用，既不回放部分键，也不影响已经绘制的内容。
+        let Some(lines) = previous_frame
+            .used_lines
+            .get(range.start.lines_index..range.end.lines_index)
+        else {
+            return;
+        };
+        let Some(wrapped_lines) = previous_frame
+            .used_wrapped_lines
+            .get(range.start.wrapped_lines_index..range.end.wrapped_lines_index)
+        else {
+            return;
+        };
+
+        for key in lines {
             if let Some((key, line)) = previous_frame.lines.remove_entry(key) {
                 current_frame.lines.insert(key, line);
             }
             current_frame.used_lines.push(key.clone());
         }
 
-        for key in &previous_frame.used_wrapped_lines
-            [range.start.wrapped_lines_index..range.end.wrapped_lines_index]
-        {
+        for key in wrapped_lines {
             if let Some((key, line)) = previous_frame.wrapped_lines.remove_entry(key) {
                 current_frame.wrapped_lines.insert(key, line);
             }
@@ -765,6 +790,9 @@ impl LineLayoutCache {
             return;
         }
         let mut state = self.state.borrow_mut();
+        if index.frame != Some(state.completed_frames) {
+            return;
+        }
         let current_frame = &mut state.current_frame;
         current_frame.used_lines.truncate(index.lines_index);
         current_frame
@@ -774,10 +802,13 @@ impl LineLayoutCache {
 
     pub fn finish_frame(&self) {
         let _font_generation = self.clear_if_font_generation_changed();
+        let mut state = self.state.borrow_mut();
         let LineLayoutCacheState {
+            completed_frames,
             previous_frame,
             current_frame,
-        } = &mut *self.state.borrow_mut();
+        } = &mut *state;
+        *completed_frames = completed_frames.wrapping_add(1);
         std::mem::swap(previous_frame, current_frame);
         // Text that kept its measurement isn't shaped again, so the layouts it holds must
         // stay cached. Wrapped lines go first, since they hold their unwrapped lines.
@@ -902,6 +933,7 @@ impl LineLayoutCache {
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
+            ..
         } = &mut *state;
         if let Some((key, layout)) = previous_frame.lines.remove_entry(key) {
             current_frame.lines.insert(key.clone(), layout.clone());
@@ -943,7 +975,8 @@ impl LineLayoutCache {
             return font_generation;
         }
 
-        *state = LineLayoutCacheState::default();
+        state.previous_frame = FrameCache::default();
+        state.current_frame = FrameCache::default();
         self.cached_font_generation
             .store(font_generation, Ordering::Release);
         font_generation
@@ -1187,6 +1220,84 @@ mod tests {
             .iter()
             .map(|g| f32::from(g.position.x))
             .collect()
+    }
+
+    fn test_cache() -> LineLayoutCache {
+        LineLayoutCache::new(
+            Arc::new(crate::NoopTextSystem::new()),
+            Arc::new(AtomicUsize::new(0)),
+        )
+    }
+
+    #[test]
+    fn layout_cache_skips_replay_after_rollback_below_range_start() {
+        let cache = test_cache();
+        for i in 0..16 {
+            cache.layout_line(format!("保留 {i}"), px(16.), &[], None);
+        }
+        let checkpoint = cache.layout_index();
+        for i in 16..26 {
+            cache.layout_line(format!("取消 {i}"), px(16.), &[], None);
+        }
+        let start = cache.layout_index();
+        cache.layout_line("被回滚的布局", px(16.), &[], None);
+        let end = cache.layout_index();
+        cache.truncate_layouts(checkpoint);
+        cache.finish_frame();
+
+        cache.reuse_layouts(start..end);
+        assert_eq!(cache.layout_index().lines_index, 0);
+        assert_eq!(cache.state.borrow().previous_frame.used_lines.len(), 16);
+    }
+
+    #[test]
+    fn layout_cache_validates_both_replay_ranges_before_moving_entries() {
+        let cache = test_cache();
+        let start = cache.layout_index();
+        let line = cache.layout_line("保留的单行文本", px(16.), &[], None);
+        let wrapped = cache.layout_wrapped_line("保留的换行文本", px(16.), &[], None, None);
+        let end = cache.layout_index();
+        cache.finish_frame();
+
+        let mut invalid_end = end.clone();
+        invalid_end.wrapped_lines_index += 1;
+        cache.reuse_layouts(start.clone()..invalid_end);
+        cache.reuse_layouts(end.clone()..start.clone());
+        assert_eq!(cache.layout_index().lines_index, 0);
+        assert_eq!(cache.layout_index().wrapped_lines_index, 0);
+
+        cache.reuse_layouts(start..end);
+        assert_eq!(cache.layout_index().lines_index, 2);
+        assert_eq!(cache.layout_index().wrapped_lines_index, 1);
+        assert!(Arc::ptr_eq(
+            &line,
+            &cache.layout_line("保留的单行文本", px(16.), &[], None)
+        ));
+        assert!(Arc::ptr_eq(
+            &wrapped,
+            &cache.layout_wrapped_line("保留的换行文本", px(16.), &[], None, None)
+        ));
+    }
+
+    #[test]
+    fn layout_cache_ignores_indices_from_stale_frames_even_if_in_bounds() {
+        let cache = test_cache();
+        let start = cache.layout_index();
+        cache.layout_line("旧帧", px(16.), &[], None);
+        let end = cache.layout_index();
+        cache.finish_frame();
+
+        let recent_start = cache.layout_index();
+        cache.layout_line("新帧", px(16.), &[], None);
+        cache.truncate_layouts(start.clone());
+        assert_eq!(cache.layout_index().lines_index, 1);
+        let recent_end = cache.layout_index();
+        cache.finish_frame();
+
+        cache.reuse_layouts(start..end);
+        assert_eq!(cache.layout_index().lines_index, 0);
+        cache.reuse_layouts(recent_start..recent_end);
+        assert_eq!(cache.layout_index().lines_index, 1);
     }
 
     #[test]

@@ -1349,6 +1349,13 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_display_changed(&self, callback: Box<dyn FnMut()>);
     fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>);
     fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>);
+    /// 支持带位置的原生命中查询。未提供位置的平台沿用最近的鼠标位置。
+    fn on_hit_test_window_control_at(
+        &self,
+        mut callback: Box<dyn FnMut(Option<Point<Pixels>>) -> Option<WindowControlArea>>,
+    ) {
+        self.on_hit_test_window_control(Box::new(move || callback(None)));
+    }
     fn on_close(&self, callback: Box<dyn FnOnce()>);
 
     /// Adds a platform view beneath the window's rendered content, hidden

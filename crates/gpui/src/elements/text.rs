@@ -590,6 +590,7 @@ enum TextPaintPass {
 
 struct TextLayoutInner {
     len: usize,
+    truncated_text: Option<SharedString>,
     lines: SmallVec<[WrappedLine; 1]>,
     line_height: Pixels,
     wrap_width: Option<Pixels>,
@@ -707,7 +708,7 @@ impl TextMeasure {
             return size;
         }
 
-        let (text, runs) = if let Some(truncate_width) = truncate_width {
+        let (shaped_text, runs) = if let Some(truncate_width) = truncate_width {
             // Taking a wrapper from the pool locks it twice and moves its
             // character width cache around, so only do it when truncating.
             let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
@@ -749,20 +750,21 @@ impl TextMeasure {
         } else {
             (text.clone(), Cow::Borrowed(runs.as_slice()))
         };
-        let len = text.len();
+        let len = shaped_text.len();
+        let truncated_text = (shaped_text != *text).then(|| shaped_text.clone());
 
         // Text that fails to shape is measured as empty.
-        let (lines, len) = window
+        let (lines, len, truncated_text) = window
             .text_system()
             .shape_text(
-                text,
+                shaped_text,
                 font_size,
                 &runs,
                 wrap_width,            // Wrap if we know the width.
                 text_style.line_clamp, // Limit the number of lines if line_clamp is set.
             )
             .log_err()
-            .map(|lines| (lines, len))
+            .map(|lines| (lines, len, truncated_text))
             .unwrap_or_default();
 
         let mut size: Size<Pixels> = Size::default();
@@ -775,6 +777,7 @@ impl TextMeasure {
             element_state.0.borrow_mut().replace(TextLayoutInner {
                 lines,
                 len,
+                truncated_text,
                 line_height,
                 wrap_width,
                 truncate_width,
@@ -790,6 +793,7 @@ impl TextLayoutInner {
     fn clone_measurement(&self) -> Self {
         Self {
             len: self.len,
+            truncated_text: self.truncated_text.clone(),
             lines: self
                 .lines
                 .iter()
@@ -1040,6 +1044,11 @@ impl TextLayout {
     /// The UTF-8 length of the underlying text.
     pub fn len(&self) -> usize {
         self.0.borrow().as_ref().unwrap().len
+    }
+
+    /// 仅在排版替换了原文时返回实际参与整形的文本，供选择范围使用。
+    pub fn truncated_text(&self) -> Option<SharedString> {
+        self.0.borrow().as_ref()?.truncated_text.clone()
     }
 
     /// The text for this layout.

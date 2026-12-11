@@ -14,7 +14,10 @@ use windows::Win32::{
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
         Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT},
     },
-    UI::Shell::{DragQueryFileW, HDROP},
+    UI::{
+        Input::KeyboardAndMouse::GetActiveWindow,
+        Shell::{DragQueryFileW, HDROP},
+    },
 };
 use windows::core::{Owned, PCWSTR};
 
@@ -89,6 +92,19 @@ pub(crate) fn write_to_clipboard(item: ClipboardItem) {
     }
 }
 
+/// 将 UTF-16 文本写入当前 UI 线程的活动窗口所拥有的剪贴板。
+pub fn write_clipboard_text(text: &str) -> Result<()> {
+    anyhow::ensure!(!text.contains('\0'), "剪贴板文本包含空字符");
+    let owner = unsafe { GetActiveWindow() };
+    anyhow::ensure!(!owner.is_invalid(), "没有可用的活动窗口");
+    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let data = allocate_clipboard_bytes(&wide)?;
+    unsafe { OpenClipboard(Some(owner))? };
+    let _clipboard = ClipboardGuard;
+    unsafe { EmptyClipboard()? };
+    set_clipboard_allocation(data, CF_UNICODETEXT.0 as u32)
+}
+
 pub(crate) fn read_from_clipboard() -> Option<ClipboardItem> {
     let _clip = ClipboardGuard::open()?;
 
@@ -148,12 +164,22 @@ where
 }
 
 fn set_clipboard_bytes<T>(data: &[T], format: u32) -> Result<()> {
+    set_clipboard_allocation(allocate_clipboard_bytes(data)?, format)
+}
+
+fn allocate_clipboard_bytes<T>(data: &[T]) -> Result<Owned<HGLOBAL>> {
     unsafe {
         let global = Owned::new(GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of_val(data))?);
         let ptr = GlobalLock(*global);
         anyhow::ensure!(!ptr.is_null(), "GlobalLock returned null");
         std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as _, data.len());
         GlobalUnlock(*global).ok();
+        Ok(global)
+    }
+}
+
+fn set_clipboard_allocation(global: Owned<HGLOBAL>, format: u32) -> Result<()> {
+    unsafe {
         SetClipboardData(format, Some(HANDLE(global.0)))?;
         // SetClipboardData succeeded — the system now owns the memory.
         std::mem::forget(global);

@@ -46,6 +46,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- `gpui` adds paint transforms, presentation-only elements, and pointer presence tracking for embedded surfaces.
+- `gpui_platform_windows` supports Windows touch pointers and exposes a helper to retire window callbacks.
 - gpui: Add `StatefulInteractiveElement::aria_disabled` to mark elements disabled in the accessibility tree. ([#321](https://github.com/zed-industries/gpui/pull/321))
 - gpui_platform: `current_headless_renderer` returns a Direct3D 11 renderer on Windows, so headless screenshot tests and GPU benchmarks run there with the same pipelines that draw windows. ([#282](https://github.com/zed-industries/gpui/pull/282))
 - gpui_platform_windows: Files can be dragged out of a window into other apps, as on macOS and Wayland. ([#316](https://github.com/zed-industries/gpui/pull/316))
@@ -61,6 +63,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- `gpui_platform_windows` retires activation and hover callbacks during window close and limits foreground work during system move and resize loops.
+- `gpui_platform_web` keeps the canvas backing size and logical viewport in sync when its CSS size or pixel density changes.
 - gpui_platform_windows: Omit the hidden native `TitleBar` from the Windows UI Automation tree when a window draws its own titlebar (`appears_transparent: true` or `titlebar: None`), so offscreen native Minimize/Maximize/Close buttons no longer duplicate custom caption buttons. ([#322](https://github.com/zed-industries/gpui/pull/322))
 - gpui: `gpui::block_on` no longer deadlocks when called re-entrantly, by updating `pollster` to 1.0. ([#336](https://github.com/zed-industries/gpui/pull/336))
 - gpui: Cached views redraw when the rem size changes through `Window::set_rem_size` or `Window::with_rem_size`, instead of replaying output laid out with the old rem size. ([#345](https://github.com/zed-industries/gpui/pull/345))

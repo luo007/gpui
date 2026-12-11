@@ -9,7 +9,6 @@ use crate::{
     NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedTransformation,
     bounds_tree::BoundsTree,
 };
-use smallvec::SmallVec;
 use std::{
     collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, time::Duration,
 };
@@ -31,6 +30,8 @@ impl From<bool> for PaddedBool32 {
     }
 }
 
+mod paint_transform;
+
 impl PaddedBool32 {
     /// The wrapped boolean.
     pub fn as_bool(self) -> bool {
@@ -39,7 +40,7 @@ impl PaddedBool32 {
 }
 
 struct Layer {
-    primitives: SmallVec<[Range<usize>; 1]>,
+    primitives: Vec<Primitive>,
     bounds: Bounds<ScaledPixels>,
     max_kind: PrimitiveKind,
     max_shared_kind: PrimitiveKind,
@@ -47,10 +48,10 @@ struct Layer {
     /// drawn as one: what was painted after the view has to cover it.
     has_native_view: bool,
 }
-
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
+    paint_transform_stack: Vec<crate::paint_transform::ScaledPaintTransform>,
     pub(crate) paint_operations: Vec<PaintOperation>,
     primitive_bounds: BoundsTree,
     layer_stack: Vec<usize>,
@@ -69,7 +70,25 @@ pub struct Scene {
 
 #[expect(missing_docs)]
 impl Scene {
+    pub(crate) fn push_paint_transform(
+        &mut self,
+        local: crate::paint_transform::ScaledPaintTransform,
+    ) {
+        let parent = self
+            .paint_transform_stack
+            .last()
+            .copied()
+            .unwrap_or_default();
+        self.paint_transform_stack.push(parent.compose(local));
+        self.paint_operations
+            .push(PaintOperation::StartTransform(local));
+    }
+    pub(crate) fn pop_paint_transform(&mut self) {
+        self.paint_transform_stack.pop();
+        self.paint_operations.push(PaintOperation::EndTransform);
+    }
     pub fn clear(&mut self) {
+        self.paint_transform_stack.clear();
         self.paint_operations.clear();
         self.primitive_bounds.clear();
         self.layer_stack.clear();
@@ -135,7 +154,7 @@ impl Scene {
     pub fn push_layer(&mut self) {
         self.layer_stack.push(self.layers.len());
         self.layers.push_back(Layer {
-            primitives: SmallVec::new(),
+            primitives: Vec::new(),
             bounds: Bounds::default(),
             max_kind: PrimitiveKind::Shadow,
             max_shared_kind: PrimitiveKind::NativeView,
@@ -165,11 +184,8 @@ impl Scene {
         let order =
             self.primitive_bounds
                 .insert(layer.bounds, layer.max_kind, layer.max_shared_kind);
-        for index in layer.primitives.into_iter().flatten() {
-            if let PaintOperation::Primitive(primitive) = &self.paint_operations[index] {
-                let primitive = primitive.clone();
-                self.push_primitive(primitive, order);
-            }
+        for primitive in layer.primitives {
+            self.push_primitive(primitive, order);
         }
     }
 
@@ -181,11 +197,7 @@ impl Scene {
     /// what was painted before each view, the view, and what was painted after.
     fn insert_layer_around_native_views(&mut self, layer: Layer) {
         let mut part = Vec::new();
-        for index in layer.primitives.into_iter().flatten() {
-            let PaintOperation::Primitive(primitive) = &self.paint_operations[index] else {
-                continue;
-            };
-            let primitive = primitive.clone();
+        for primitive in layer.primitives {
             if primitive.kind() == PrimitiveKind::NativeView {
                 self.insert_layer_part(std::mem::take(&mut part));
                 self.insert_layer_part(vec![primitive]);
@@ -222,7 +234,15 @@ impl Scene {
     }
 
     /// Returns whether the primitive was kept, rather than clipped away.
-    fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
+    fn try_insert_primitive(&mut self, mut primitive: Primitive) -> bool {
+        let transform = self
+            .paint_transform_stack
+            .last()
+            .copied()
+            .unwrap_or_default();
+        let changed = transform != crate::paint_transform::ScaledPaintTransform::default();
+        let original = changed.then(|| primitive.clone());
+        primitive.apply_paint_transform(transform);
         let clipped_bounds = primitive.clipped_bounds();
         if clipped_bounds.is_empty() {
             return false;
@@ -236,11 +256,7 @@ impl Scene {
             layer.max_kind = layer.max_kind.max(kind);
             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
             layer.has_native_view |= kind == PrimitiveKind::NativeView;
-            let index = self.paint_operations.len();
-            match layer.primitives.last_mut() {
-                Some(range) if range.end == index => range.end += 1,
-                _ => layer.primitives.push(index..index + 1),
-            }
+            layer.primitives.push(primitive.clone());
         } else {
             let order = self
                 .primitive_bounds
@@ -248,7 +264,7 @@ impl Scene {
             self.push_primitive(primitive.clone(), order);
         }
         self.paint_operations
-            .push(PaintOperation::Primitive(primitive));
+            .push(PaintOperation::Primitive(original.unwrap_or(primitive)));
         true
     }
 
@@ -299,6 +315,8 @@ impl Scene {
                 }
                 PaintOperation::StartLayer => self.push_layer(),
                 PaintOperation::EndLayer => self.pop_layer(),
+                PaintOperation::StartTransform(transform) => self.push_paint_transform(*transform),
+                PaintOperation::EndTransform => self.pop_paint_transform(),
             }
         }
     }
@@ -486,6 +504,8 @@ pub(crate) enum PaintOperation {
     Primitive(Primitive),
     StartLayer,
     EndLayer,
+    StartTransform(crate::paint_transform::ScaledPaintTransform),
+    EndTransform,
 }
 
 #[derive(Clone)]

@@ -13,6 +13,7 @@ mod keyboard;
 mod platform;
 mod system_notifications;
 mod system_settings;
+mod touch;
 mod util;
 mod vsync;
 mod window;
@@ -28,11 +29,13 @@ pub(crate) use keyboard::*;
 pub(crate) use platform::*;
 pub(crate) use system_notifications::*;
 pub(crate) use system_settings::*;
+pub(crate) use touch::*;
 pub(crate) use util::*;
 pub(crate) use vsync::*;
 pub(crate) use window::*;
 pub(crate) use wrapper::*;
 
+pub use clipboard::write_clipboard_text;
 pub use platform::WindowsPlatform;
 
 // `cfg(test)` here doesn't build `gpui_renderer_d3d11`'s headless renderer; only its features do.
@@ -43,3 +46,5 @@ pub use platform::WindowsPlatform;
 pub use gpui_renderer_d3d11::D3D11HeadlessRenderer;
 
 pub(crate) use windows::Win32::Foundation::HWND;
+
+pub use window::retire_window_callbacks;

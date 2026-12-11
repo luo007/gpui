@@ -10,7 +10,7 @@ use windows::{
         UI::{
             Controls::*,
             HiDpi::*,
-            Input::{Ime::*, KeyboardAndMouse::*},
+            Input::{Ime::*, KeyboardAndMouse::*, Pointer::*},
             WindowsAndMessaging::*,
         },
     },
@@ -32,6 +32,16 @@ pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_GPUI_GPU_DEVICE_LOST +
 pub(crate) const WM_GPUI_START_EXTERNAL_DRAG: u32 = WM_GPUI_PRESENTABILITY_CHANGED + 1;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+
+fn run_modal_tasks(mut run_one: impl FnMut() -> bool) {
+    // 地图持续供帧时，系统移动/缩放或菜单循环也必须及时处理下一条鼠标消息。
+    let started = std::time::Instant::now();
+    for _ in 0..8 {
+        if started.elapsed() >= std::time::Duration::from_millis(2) || !run_one() {
+            break;
+        }
+    }
+}
 
 /// Coordinates window draws on the UI thread. Owned by the platform and
 /// shared with every window (like `WindowsPlatformState::cursor_visible`),
@@ -149,6 +159,11 @@ impl WindowsWindowInner {
             }
             WM_MOUSEWHEEL => self.handle_mouse_wheel_msg(handle, wparam, lparam),
             WM_MOUSEHWHEEL => self.handle_mouse_horizontal_wheel_msg(handle, wparam, lparam),
+            WM_POINTERDOWN => self.handle_pointer_down_msg(handle, wparam, lparam),
+            WM_POINTERUPDATE => self.handle_pointer_update_msg(handle, wparam, lparam),
+            WM_POINTERUP => self.handle_pointer_up_msg(handle, wparam, lparam),
+            WM_POINTERCAPTURECHANGED => self.handle_pointer_capture_changed_msg(wparam),
+            WM_CANCELMODE => self.handle_cancel_mode_msg(),
             WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
             WM_CHAR => self.handle_char_msg(wparam),
@@ -302,10 +317,14 @@ impl WindowsWindowInner {
 
     fn handle_timer_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
         if wparam.0 == SIZE_MOVE_LOOP_TIMER_ID {
-            let mut runnables = self.main_receiver.clone().try_iter();
-            while let Some(Ok(runnable)) = runnables.next() {
+            let mut receiver = self.main_receiver.clone();
+            run_modal_tasks(|| {
+                let Ok(Some(runnable)) = receiver.try_pop() else {
+                    return false;
+                };
                 WindowsDispatcher::execute_runnable(runnable);
-            }
+                true
+            });
             self.handle_paint_msg(handle)
         } else {
             None
@@ -411,20 +430,19 @@ impl WindowsWindowInner {
         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
         // the flag for tight `is_cursor_visible()` semantics.
         self.state.cursor_visible.store(true, Ordering::Relaxed);
-        if let Some(mut callback) = self.state.callbacks.hovered_status_change.take() {
-            callback(false);
-            self.state
-                .callbacks
-                .hovered_status_change
-                .set(Some(callback));
-        }
-        if let Some(mut func) = self.state.callbacks.input.take() {
-            func(PlatformInput::MouseExited(MouseExitEvent {
+        let callbacks = &self.state.callbacks;
+        callbacks.notify_hovered(false);
+        if !callbacks.closed.get()
+            && let Some(mut input) = callbacks.input.take()
+        {
+            input(PlatformInput::MouseExited(MouseExitEvent {
                 position: self.state.mouse_position.get(),
                 pressed_button: None,
                 modifiers: current_modifiers(),
             }));
-            self.state.callbacks.input.set(Some(func));
+            if !callbacks.closed.get() {
+                callbacks.input.set(Some(input));
+            }
         }
 
         Some(0)
@@ -664,6 +682,127 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
+    fn pointer_logical_position(&self, handle: HWND, lparam: LPARAM) -> Point<Pixels> {
+        let mut cursor_point = POINT {
+            x: lparam.signed_loword().into(),
+            y: lparam.signed_hiword().into(),
+        };
+        unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
+        logical_point(
+            cursor_point.x as f32,
+            cursor_point.y as f32,
+            self.state.scale_factor.get(),
+        )
+    }
+
+    fn dispatch_platform_inputs(&self, inputs: Vec<PlatformInput>) {
+        if inputs.is_empty() {
+            return;
+        }
+        for input in inputs {
+            let Some(mut func) = self.state.callbacks.input.take() else {
+                break;
+            };
+            let _ = func(input);
+            self.state.callbacks.input.set(Some(func));
+        }
+    }
+
+    fn cancel_all_touches(&self) {
+        let inputs = self
+            .state
+            .touch_state
+            .borrow_mut()
+            .clear_all(current_modifiers());
+        self.dispatch_platform_inputs(inputs);
+    }
+
+    fn handle_pointer_down_msg(
+        &self,
+        handle: HWND,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<isize> {
+        let pointer_id = wparam.loword() as u32;
+        if !is_touch_pointer(pointer_id) {
+            return None;
+        }
+        let position = self.pointer_logical_position(handle, lparam);
+        let force = pointer_touch_force(pointer_id);
+        self.state.mouse_position.set(position);
+        let inputs = self.state.touch_state.borrow_mut().on_down(
+            pointer_id,
+            position,
+            force,
+            current_modifiers(),
+        );
+        self.dispatch_platform_inputs(inputs);
+        Some(0)
+    }
+
+    fn handle_pointer_update_msg(
+        &self,
+        handle: HWND,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<isize> {
+        let pointer_id = wparam.loword() as u32;
+        let tracked = self.state.touch_state.borrow().is_tracked(pointer_id);
+        if !tracked && !is_touch_pointer(pointer_id) {
+            return None;
+        }
+        let position = self.pointer_logical_position(handle, lparam);
+        let force = pointer_touch_force(pointer_id);
+        self.state.mouse_position.set(position);
+        let inputs = self.state.touch_state.borrow_mut().on_update(
+            pointer_id,
+            position,
+            force,
+            current_modifiers(),
+        );
+        self.dispatch_platform_inputs(inputs);
+        Some(0)
+    }
+
+    fn handle_pointer_up_msg(&self, handle: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        let pointer_id = wparam.loword() as u32;
+        let tracked = self.state.touch_state.borrow().is_tracked(pointer_id);
+        if !tracked && !is_touch_pointer(pointer_id) {
+            return None;
+        }
+        let position = self.pointer_logical_position(handle, lparam);
+        let force = pointer_touch_force(pointer_id);
+        self.state.mouse_position.set(position);
+        let inputs = self.state.touch_state.borrow_mut().on_up(
+            pointer_id,
+            position,
+            force,
+            current_modifiers(),
+        );
+        self.dispatch_platform_inputs(inputs);
+        Some(0)
+    }
+
+    fn handle_pointer_capture_changed_msg(&self, wparam: WPARAM) -> Option<isize> {
+        let pointer_id = wparam.loword() as u32;
+        let tracked = self.state.touch_state.borrow().is_tracked(pointer_id);
+        if !tracked {
+            return None;
+        }
+        let inputs = self
+            .state
+            .touch_state
+            .borrow_mut()
+            .on_cancel(pointer_id, current_modifiers());
+        self.dispatch_platform_inputs(inputs);
+        Some(0)
+    }
+
+    fn handle_cancel_mode_msg(&self) -> Option<isize> {
+        self.cancel_all_touches();
+        None
+    }
+
     fn retrieve_caret_position(&self) -> Option<POINT> {
         self.with_input_handler_and_scale_factor(|input_handler, scale_factor| {
             let caret_range = input_handler.selected_text_range(false)?;
@@ -839,6 +978,7 @@ impl WindowsWindowInner {
 
         if !activated {
             this.state.cursor_visible.store(true, Ordering::Relaxed);
+            this.cancel_all_touches();
         }
 
         // When the window is activated (gains focus), reset the modifier tracking state.
@@ -861,10 +1001,7 @@ impl WindowsWindowInner {
 
         self.executor
             .spawn(async move {
-                if let Some(mut func) = this.state.callbacks.active_status_change.take() {
-                    func(activated);
-                    this.state.callbacks.active_status_change.set(Some(func));
-                }
+                this.state.callbacks.notify_active(activated);
             })
             .detach();
 
@@ -1019,9 +1156,19 @@ impl WindowsWindowInner {
             return None;
         }
 
+        let mut cursor_point = POINT {
+            x: lparam.signed_loword().into(),
+            y: lparam.signed_hiword().into(),
+        };
+
+        unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
         let callback = self.state.callbacks.hit_test_window_control.take();
         let drag_area = if let Some(mut callback) = callback {
-            let area = callback();
+            let area = callback(Some(logical_point(
+                cursor_point.x as f32,
+                cursor_point.y as f32,
+                self.state.scale_factor.get(),
+            )));
             self.state
                 .callbacks
                 .hit_test_window_control
@@ -1156,6 +1303,22 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        if button == MouseButton::Left
+            && matches!(
+                wparam.0 as u32,
+                HTCAPTION
+                    | HTLEFT
+                    | HTRIGHT
+                    | HTTOP
+                    | HTBOTTOM
+                    | HTTOPLEFT
+                    | HTTOPRIGHT
+                    | HTBOTTOMLEFT
+                    | HTBOTTOMRIGHT
+            )
+        {
+            return None;
+        }
         if let Some(mut func) = self.state.callbacks.input.take() {
             let scale_factor = self.state.scale_factor.get();
             let mut cursor_point = POINT {
@@ -1409,10 +1572,7 @@ impl WindowsWindowInner {
                     return;
                 }
                 this.state.last_visibility.set(Some(visibility));
-                if let Some(mut callback) = this.state.callbacks.visibility_change.take() {
-                    callback(visibility);
-                    this.state.callbacks.visibility_change.set(Some(callback));
-                }
+                this.state.callbacks.notify_visibility(visibility);
             })
             .detach();
     }
@@ -1595,13 +1755,7 @@ impl WindowsWindowInner {
             };
         }
         if !self.state.hovered.replace(true) {
-            if let Some(mut callback) = self.state.callbacks.hovered_status_change.take() {
-                callback(true);
-                self.state
-                    .callbacks
-                    .hovered_status_change
-                    .set(Some(callback));
-            }
+            self.state.callbacks.notify_hovered(true);
         }
     }
 
@@ -1966,6 +2120,25 @@ fn notify_frame_changed(handle: HWND) {
     }
 }
 
+fn is_touch_pointer(pointer_id: u32) -> bool {
+    let mut pointer_type = POINTER_INPUT_TYPE::default();
+    // SAFETY: pointer_type 指向有效、可写的输出缓冲区。
+    unsafe { GetPointerType(pointer_id, &mut pointer_type).is_ok() && pointer_type == PT_TOUCH }
+}
+
+fn pointer_touch_force(pointer_id: u32) -> Option<f32> {
+    let mut info = POINTER_TOUCH_INFO::default();
+    // SAFETY: info 指向有效、可写的触控信息缓冲区。
+    if unsafe { GetPointerTouchInfo(pointer_id, &mut info).is_err() } {
+        return None;
+    }
+    if (info.touchMask & TOUCH_MASK_PRESSURE) != 0 && info.pressure > 0 {
+        Some((info.pressure as f32 / 1024.0).clamp(0.0, 1.0))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::hidden_titlebar_getobject_result;
@@ -1998,5 +2171,30 @@ mod tests {
         let uia_root_objid = LPARAM(-25);
         assert_eq!(hidden_titlebar_getobject_result(true, client_objid), None);
         assert_eq!(hidden_titlebar_getobject_result(true, uia_root_objid), None);
+    }
+}
+
+#[cfg(test)]
+mod modal_task_tests {
+    use super::run_modal_tasks;
+
+    #[test]
+    fn 连续入队的前台任务会让出系统拖动循环() {
+        let mut completed = 0;
+        run_modal_tasks(|| {
+            completed += 1;
+            true
+        });
+        assert!((1..=8).contains(&completed));
+    }
+
+    #[test]
+    fn 耗时任务结束后保留下个任务到下一次调度() {
+        let mut tasks = [true, false].into_iter();
+        run_modal_tasks(|| {
+            std::thread::sleep(std::time::Duration::from_millis(4));
+            tasks.next().unwrap()
+        });
+        assert_eq!(tasks.next(), Some(false));
     }
 }

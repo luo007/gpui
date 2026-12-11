@@ -87,6 +87,45 @@ impl PathTiles {
         &self.curves
     }
 
+    /// Applies a paint transform to binned curves and tiles in device-pixel space.
+    pub(crate) fn transformed(&self, t: crate::paint_transform::ScaledPaintTransform) -> Self {
+        let map_point =
+            |p: Point<f32>| point(p.x * t.scale + t.offset.x.0, p.y * t.scale + t.offset.y.0);
+        let scale_vec = |p: Point<f32>| point(p.x * t.scale, p.y * t.scale);
+        let tiles = self
+            .tiles
+            .iter()
+            .map(|tile| PathTile {
+                paint: tile.paint,
+                curve_start: tile.curve_start,
+                curve_count: tile.curve_count,
+                backdrop: tile.backdrop,
+                top_left: map_point(tile.top_left),
+                bottom_right: map_point(tile.bottom_right),
+                reference: map_point(tile.reference),
+                curves_top_left: map_point(tile.curves_top_left),
+                curves_bottom_right: map_point(tile.curves_bottom_right),
+            })
+            .collect();
+        let curves = self
+            .curves
+            .iter()
+            .map(|curve| PathCurve {
+                p0: map_point(curve.p0),
+                p1: map_point(curve.p1),
+                a: scale_vec(curve.a),
+                b: scale_vec(curve.b),
+                sign: curve.sign,
+                pad: curve.pad,
+            })
+            .collect();
+        Self {
+            bounds: t.bounds(self.bounds),
+            tiles,
+            curves,
+        }
+    }
+
     /// Drops the tiles that lie entirely outside `mask`.
     pub(crate) fn retain_visible(&mut self, mask: Bounds<ScaledPixels>) {
         self.tiles.retain(|tile| {

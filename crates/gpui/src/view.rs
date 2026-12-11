@@ -327,6 +327,8 @@ struct ViewElementCacheKey {
     text_style: TextStyle,
     rem_size: Pixels,
     opacity: f32,
+    paint_transform: crate::PaintTransform,
+    presentation_context: crate::window::presentation_only::PresentationContext,
 }
 
 #[cfg(not(gpui_hot_reload))]
@@ -540,6 +542,8 @@ fn prepaint_view(
                 let text_style = window.text_style();
                 let rem_size = window.rem_size();
                 let opacity = window.element_opacity();
+                let paint_transform = window.paint_transform();
+                let presentation_context = window.presentation_context();
 
                 // Opacity is compared by bits so that a NaN opacity still matches itself
                 // and the view keeps using its cache.
@@ -549,6 +553,8 @@ fn prepaint_view(
                     && element_state.cache_key.text_style == text_style
                     && element_state.cache_key.rem_size == rem_size
                     && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
+                    && element_state.cache_key.paint_transform == paint_transform
+                    && element_state.cache_key.presentation_context == presentation_context
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
                 {
@@ -586,6 +592,8 @@ fn prepaint_view(
                             text_style,
                             rem_size,
                             opacity,
+                            paint_transform,
+                            presentation_context,
                         },
                     },
                 )

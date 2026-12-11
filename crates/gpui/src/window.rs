@@ -72,6 +72,9 @@ use uuid::Uuid;
 
 pub(crate) mod a11y;
 mod native_view;
+mod paint_transform;
+mod pointer_presence;
+pub(crate) mod presentation_only;
 mod prompts;
 
 pub use a11y::A11ySubtreeBuilder;
@@ -1049,6 +1052,8 @@ pub(crate) struct DeferredDraw {
     element_id_stack: ElementIdStack,
     text_style_stack: Vec<TextStyleRefinement>,
     content_mask: Option<ContentMask<Pixels>>,
+    paint_transform: crate::PaintTransform,
+    presentation_context: presentation_only::PresentationContext,
     rem_size: Pixels,
     element: Option<AnyElement>,
     absolute_offset: Point<Pixels>,
@@ -1065,9 +1070,12 @@ pub(crate) struct Frame {
     pub(crate) element_states: FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
     accessed_element_states: Vec<(GlobalElementId, TypeId)>,
     pub(crate) mouse_listeners: Vec<Option<AnyMouseListener>>,
+    pointer_presence_observers: Vec<pointer_presence::FrameObserver>,
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
     pub(crate) hitboxes: Vec<Hitbox>,
+    presentation_owners: FxHashSet<GlobalElementId>,
+    hitbox_presentation_owners: FxHashMap<HitboxId, SmallVec<[GlobalElementId; 2]>>,
     pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
@@ -1101,8 +1109,10 @@ pub(crate) struct PaintIndex {
     #[cfg(any(test, feature = "test-support"))]
     debug_bounds_index: usize,
     mouse_listeners_index: usize,
+    pointer_presence_index: usize,
     input_handlers_index: usize,
     cursor_styles_index: usize,
+    window_controls_index: usize,
     accessed_element_states_index: usize,
     tab_handle_index: usize,
     line_layout_index: LineLayoutIndex,
@@ -1123,9 +1133,12 @@ impl Frame {
             element_states: FxHashMap::default(),
             accessed_element_states: Vec::new(),
             mouse_listeners: Vec::new(),
+            pointer_presence_observers: Vec::new(),
             dispatch_tree,
             scene: Scene::default(),
             hitboxes: Vec::new(),
+            presentation_owners: FxHashSet::default(),
+            hitbox_presentation_owners: FxHashMap::default(),
             window_control_hitboxes: Vec::new(),
             deferred_draws: Vec::new(),
             input_handlers: Vec::new(),
@@ -1151,6 +1164,7 @@ impl Frame {
         self.element_states.clear();
         self.accessed_element_states.clear();
         self.mouse_listeners.clear();
+        self.pointer_presence_observers.clear();
         self.dispatch_tree.clear();
         self.scene.clear();
         self.input_handlers.clear();
@@ -1158,6 +1172,8 @@ impl Frame {
         self.cursor_styles.clear();
         self.painted_images.clear();
         self.hitboxes.clear();
+        self.presentation_owners.clear();
+        self.hitbox_presentation_owners.clear();
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
         self.tab_stops.clear();
@@ -1550,6 +1566,8 @@ pub struct Window {
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     pub(crate) element_opacity: f32,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
+    paint_transform: crate::PaintTransform,
+    presentation_context: presentation_only::PresentationContext,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
     /// window, so that only actual changes are forwarded (reconfiguring a live
@@ -1572,6 +1590,7 @@ pub struct Window {
     default_prevented: bool,
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
+    raw_pointer: pointer_presence::WindowState,
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
@@ -1585,6 +1604,7 @@ pub struct Window {
         SingleSubscriberSet<Box<dyn FnMut(WindowVisibility, &mut Window, &mut App) -> bool>>,
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
+    submitted_frames: u64,
     /// The rendered scene's [`Scene::animation_frame_interval`]. While it is
     /// `Some`, the scene must keep being presented even when nothing is redrawn.
     scene_animation_interval: Rc<Cell<Option<Duration>>>,
@@ -1613,6 +1633,8 @@ pub struct Window {
     /// The hitbox that has captured the pointer, if any.
     /// While captured, mouse events route to this hitbox regardless of hit testing.
     captured_hitbox: Option<HitboxId>,
+    capture_presentation_owners: SmallVec<[GlobalElementId; 2]>,
+    presentation_drag: Option<(EntityId, SmallVec<[GlobalElementId; 2]>)>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector: Option<Entity<Inspector>>,
     #[cfg(feature = "profiler")]
@@ -2598,17 +2620,23 @@ impl Window {
                     .unwrap_or(DispatchEventResult::default())
             })
         });
-        platform_window.on_hit_test_window_control({
+        platform_window.on_hit_test_window_control_at({
             let mut cx = cx.to_async();
-            Box::new(move || {
+            Box::new(move |position| {
                 handle
                     .update(&mut cx, |_, window, _cx| {
-                        for (area, hitbox) in &window.rendered_frame.window_control_hitboxes {
-                            if window.mouse_hit_test.ids.contains(&hitbox.id) {
-                                return Some(*area);
-                            }
+                        let frame = &window.rendered_frame;
+                        if frame.window_control_hitboxes.is_empty() {
+                            return None;
                         }
-                        None
+                        let hit = frame.hit_test(position.unwrap_or(window.mouse_position));
+                        hit.ids.iter().take(hit.hover_hitbox_count).find_map(|id| {
+                            frame
+                                .window_control_hitboxes
+                                .iter()
+                                .find(|(_, box_)| box_.id == *id)
+                                .map(|(area, _)| *area)
+                        })
                     })
                     .with_context(|| {
                         format!(
@@ -2755,6 +2783,10 @@ impl Window {
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
+            paint_transform: crate::PaintTransform::default(),
+            presentation_context: presentation_only::PresentationContext::default(),
+            capture_presentation_owners: SmallVec::new(),
+            presentation_drag: None,
             element_opacity: 1.0,
             requested_autoscroll: None,
             last_text_input_configuration: None,
@@ -2774,6 +2806,7 @@ impl Window {
             default_prevented: true,
             mouse_position,
             mouse_hit_test: HitTest::default(),
+            raw_pointer: pointer_presence::WindowState::default(),
             modifiers,
             capslock,
             scale_factor,
@@ -2786,6 +2819,7 @@ impl Window {
             visibility_observers: SingleSubscriberSet::new(),
             hovered,
             needs_present,
+            submitted_frames: 0,
             scene_animation_interval,
             input_rate_tracker,
             #[cfg(feature = "profiler")]
@@ -3058,6 +3092,11 @@ impl Window {
     pub fn focused(&self, cx: &App) -> Option<FocusHandle> {
         self.focus
             .and_then(|id| FocusHandle::for_id(id, &cx.focus_handles))
+    }
+
+    /// 焦点变更的窗口内世代；可识别同一帧内离开后返回同一控件的情况。
+    pub fn focus_generation(&self) -> u64 {
+        self.focus_generation
     }
 
     /// While focus-lost listeners are being dispatched, returns the closest ancestor of the
@@ -3477,6 +3516,7 @@ impl Window {
         self.viewport_size = self.platform_window.content_size();
         cx.sync_window_update_display(self);
         self.mouse_position = self.platform_window.mouse_position();
+        self.raw_pointer.invalidate();
 
         self.refresh();
 
@@ -3590,6 +3630,12 @@ impl Window {
     #[cfg(any(test, feature = "test-support"))]
     pub fn painted_underlines(&self) -> Vec<Underline> {
         self.rendered_frame.scene.underlines.clone()
+    }
+
+    /// 读取实际完成帧的原语，供绘制变换集成验收使用。
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn painted_scene(&self) -> &crate::Scene {
+        &self.rendered_frame.scene
     }
 
     /// Set the content size of the window.
@@ -4082,7 +4128,12 @@ impl Window {
     #[inline]
     fn snapped_content_mask(&self) -> ContentMask<ScaledPixels> {
         ContentMask {
-            bounds: self.cover_bounds(self.content_mask().bounds),
+            // 变换前向外取整会在缩放后越过祖先裁剪，变换作用域保留精确边界。
+            bounds: if self.paint_transform.changes_geometry() {
+                self.content_mask().bounds.scale(self.scale_factor())
+            } else {
+                self.cover_bounds(self.content_mask().bounds)
+            },
         }
     }
 
@@ -4146,12 +4197,22 @@ impl Window {
     ///
     /// The capture is automatically released on mouse up.
     pub fn capture_pointer(&mut self, hitbox_id: HitboxId) {
+        if self.is_presentation_only() {
+            return;
+        }
         self.captured_hitbox = Some(hitbox_id);
+        self.capture_presentation_owners = self
+            .rendered_frame
+            .hitbox_presentation_owners
+            .get(&hitbox_id)
+            .cloned()
+            .unwrap_or_default();
     }
 
     /// Releases any active pointer capture.
     pub fn release_pointer(&mut self) {
         self.captured_hitbox = None;
+        self.capture_presentation_owners.clear();
     }
 
     /// Returns the hitbox that has captured the pointer, if any.
@@ -4312,6 +4373,7 @@ impl Window {
         self.scene_animation_interval
             .set(self.rendered_frame.scene.animation_frame_interval());
         self.next_frame.clear();
+        self.commit_pointer_presence_frame(cx);
         self.image_atlas_cache.finish_frame(
             self.sprite_atlas.as_ref(),
             &self.rendered_frame.painted_images,
@@ -4409,6 +4471,7 @@ impl Window {
         #[cfg(feature = "profiler")]
         let present_start = self.window_profiler.now();
         self.platform_window.draw(&self.rendered_frame.scene);
+        self.submitted_frames = self.submitted_frames.saturating_add(1);
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(
             present_start,
@@ -4434,6 +4497,11 @@ impl Window {
     #[cfg(feature = "profiler")]
     pub fn input_latency_snapshot(&self) -> profiler::InputLatencySnapshot {
         self.window_profiler.input_latency_snapshot()
+    }
+
+    /// 窗口向平台提交完成的帧数，静止或跳过的帧不计入。
+    pub fn submitted_frame_count(&self) -> u64 {
+        self.submitted_frames
     }
 
     /// Returns a snapshot of the current frame-duration histograms.
@@ -4541,6 +4609,7 @@ impl Window {
             tooltip_element = self.prepaint_tooltip(cx);
         }
 
+        self.release_unmounted_presentation_capture(cx);
         self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
 
         // Now actually paint the elements.
@@ -4699,7 +4768,16 @@ impl Window {
             traversal_order.sort_by_key(|ix| self.next_frame.deferred_draws[*ix].priority);
 
             for deferred_draw_ix in traversal_order {
-                let (element, parent_node, current_view, rem_size, absolute_offset, prepaint_range) = {
+                let (
+                    element,
+                    parent_node,
+                    current_view,
+                    rem_size,
+                    absolute_offset,
+                    prepaint_range,
+                    paint_transform,
+                    presentation_context,
+                ) = {
                     let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
                     self.element_id_stack
                         .clone_from(&deferred_draw.element_id_stack);
@@ -4712,37 +4790,49 @@ impl Window {
                         deferred_draw.rem_size,
                         deferred_draw.absolute_offset,
                         deferred_draw.prepaint_range.clone(),
+                        deferred_draw.paint_transform,
+                        deferred_draw.presentation_context.clone(),
                     )
                 };
                 self.next_frame.dispatch_tree.set_active_node(parent_node);
 
                 let prepaint_start = self.prepaint_index();
-                if let Some(mut element) = element {
-                    let content_mask =
-                        self.next_frame.deferred_draws[deferred_draw_ix].content_mask;
-                    let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
-                        self.with_rendered_view(current_view, |window| {
-                            window.with_rem_size(Some(rem_size), |window| {
-                                window.with_absolute_element_offset(absolute_offset, |window| {
-                                    window.with_content_mask(content_mask, |window| {
-                                        element.prepaint(window, cx);
+                self.with_presentation_context(presentation_context, |window| {
+                    if let Some(mut element) = element {
+                        let content_mask =
+                            window.next_frame.deferred_draws[deferred_draw_ix].content_mask;
+                        let (result, accessed_entities) = cx.detect_accessed_entities(|cx| {
+                            window.with_paint_transform(paint_transform, |window| {
+                                window.with_rendered_view(current_view, |window| {
+                                    window.with_rem_size(Some(rem_size), |window| {
+                                        window.with_absolute_element_offset(
+                                            absolute_offset,
+                                            |window| {
+                                                window.with_content_mask(content_mask, |window| {
+                                                    element.prepaint(window, cx);
+                                                });
+                                            },
+                                        );
                                     });
                                 });
-                            });
+                            })
                         });
-                    });
-                    self.next_frame.deferred_draws[deferred_draw_ix].accessed_entities =
-                        accessed_entities;
-                    self.next_frame.deferred_draws[deferred_draw_ix].element = Some(element);
-                } else {
-                    cx.entities.extend_accessed(
-                        self.next_frame.deferred_draws[deferred_draw_ix]
-                            .accessed_entities
-                            .iter()
-                            .copied(),
-                    );
-                    self.reuse_prepaint(prepaint_range);
-                }
+                        if let Err(error) = result {
+                            log::error!("{error}");
+                        }
+                        let draw = &mut window.next_frame.deferred_draws[deferred_draw_ix];
+                        draw.accessed_entities = accessed_entities;
+                        draw.element = Some(element);
+                    } else {
+                        cx.entities.extend_accessed(
+                            window.next_frame.deferred_draws[deferred_draw_ix]
+                                .accessed_entities
+                                .iter()
+                                .copied(),
+                        );
+                        window.reuse_prepaint(prepaint_range);
+                    }
+                });
                 let prepaint_end = self.prepaint_index();
                 self.next_frame.deferred_draws[deferred_draw_ix].prepaint_range =
                     prepaint_start..prepaint_end;
@@ -4773,24 +4863,40 @@ impl Window {
                 .dispatch_tree
                 .set_active_node(deferred_draw.parent_node);
 
-            let paint_start = self.paint_index();
             let content_mask = deferred_draw.content_mask;
-            if let Some(element) = deferred_draw.element.as_mut() {
-                let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
-                    self.with_rendered_view(deferred_draw.current_view, |window| {
-                        window.with_content_mask(content_mask, |window| {
-                            window.with_rem_size(Some(deferred_draw.rem_size), |window| {
-                                element.paint(window, cx);
-                            });
+            let result = self.with_content_mask(content_mask, |window| {
+                window.with_presentation_context(
+                    deferred_draw.presentation_context.clone(),
+                    |window| {
+                        window.with_paint_transform(deferred_draw.paint_transform, |window| {
+                            // 范围不包含恢复作用域的标记，避免下帧在已恢复的变换内重复回放。
+                            let paint_start = window.paint_index();
+                            if let Some(element) = deferred_draw.element.as_mut() {
+                                let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
+                                    window.with_rendered_view(
+                                        deferred_draw.current_view,
+                                        |window| {
+                                            window.with_rem_size(
+                                                Some(deferred_draw.rem_size),
+                                                |window| {
+                                                    element.paint(window, cx);
+                                                },
+                                            );
+                                        },
+                                    );
+                                });
+                                deferred_draw.accessed_entities.extend(accessed_entities);
+                            } else {
+                                window.reuse_paint(deferred_draw.paint_range.clone());
+                            }
+                            deferred_draw.paint_range = paint_start..window.paint_index();
                         })
-                    })
-                });
-                deferred_draw.accessed_entities.extend(accessed_entities);
-            } else {
-                self.reuse_paint(deferred_draw.paint_range.clone());
+                    },
+                )
+            });
+            if let Err(error) = result {
+                log::error!("{error}");
             }
-            let paint_end = self.paint_index();
-            deferred_draw.paint_range = paint_start..paint_end;
         }
         self.next_frame.deferred_draws = deferred_draws;
         self.element_id_stack.clear();
@@ -4815,6 +4921,22 @@ impl Window {
     }
 
     pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
+        for hitbox in
+            &self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
+        {
+            if let Some(owners) = self
+                .rendered_frame
+                .hitbox_presentation_owners
+                .get(&hitbox.id)
+            {
+                self.next_frame
+                    .presentation_owners
+                    .extend(owners.iter().cloned());
+                self.next_frame
+                    .hitbox_presentation_owners
+                    .insert(hitbox.id, owners.clone());
+            }
+        }
         self.next_frame.hitboxes.extend(
             self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
                 .iter()
@@ -4855,6 +4977,8 @@ impl Window {
                     element_id_stack: deferred_draw.element_id_stack.clone(),
                     text_style_stack: deferred_draw.text_style_stack.clone(),
                     content_mask: deferred_draw.content_mask,
+                    paint_transform: deferred_draw.paint_transform,
+                    presentation_context: deferred_draw.presentation_context.clone(),
                     rem_size: deferred_draw.rem_size,
                     priority: deferred_draw.priority,
                     element: None,
@@ -4872,8 +4996,10 @@ impl Window {
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds_index: self.next_frame.debug_bounds_records.len(),
             mouse_listeners_index: self.next_frame.mouse_listeners.len(),
+            pointer_presence_index: self.next_frame.pointer_presence_observers.len(),
             input_handlers_index: self.next_frame.input_handlers.len(),
             cursor_styles_index: self.next_frame.cursor_styles.len(),
+            window_controls_index: self.next_frame.window_control_hitboxes.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             line_layout_index: self.text_system.layout_index(),
@@ -4882,6 +5008,12 @@ impl Window {
     }
 
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+        self.next_frame.pointer_presence_observers.extend(
+            self.rendered_frame.pointer_presence_observers
+                [range.start.pointer_presence_index..range.end.pointer_presence_index]
+                .iter()
+                .cloned(),
+        );
         // Cached elements still exist in the frame even when their paint methods don't run.
         #[cfg(any(test, feature = "test-support"))]
         for (selector, bounds) in &self.rendered_frame.debug_bounds_records
@@ -4890,6 +5022,10 @@ impl Window {
             self.next_frame
                 .record_debug_bounds(selector.clone(), *bounds);
         }
+        self.next_frame.window_control_hitboxes.extend_from_slice(
+            &self.rendered_frame.window_control_hitboxes
+                [range.start.window_controls_index..range.end.window_controls_index],
+        );
         self.next_frame.cursor_styles.extend(
             self.rendered_frame.cursor_styles
                 [range.start.cursor_styles_index..range.end.cursor_styles_index]
@@ -4952,6 +5088,9 @@ impl Window {
     /// Updates the cursor style at the platform level. This method should only be called
     /// during the paint phase of element drawing.
     pub fn set_cursor_style(&mut self, style: CursorStyle, hitbox: &Hitbox) {
+        if self.is_presentation_only() {
+            return;
+        }
         self.invalidator.debug_assert_paint();
         self.next_frame.cursor_styles.push(CursorStyleRequest {
             hitbox_id: Some(hitbox.id),
@@ -4964,6 +5103,9 @@ impl Window {
     /// `set_cursor_style`. This method should only be called during the paint
     /// phase of element drawing.
     pub fn set_window_cursor_style(&mut self, style: CursorStyle) {
+        if self.is_presentation_only() {
+            return;
+        }
         self.invalidator.debug_assert_paint();
         self.next_frame.cursor_styles.push(CursorStyleRequest {
             hitbox_id: None,
@@ -4976,9 +5118,11 @@ impl Window {
     pub fn set_tooltip(&mut self, tooltip: AnyTooltip) -> TooltipId {
         self.invalidator.debug_assert_prepaint();
         let id = TooltipId(post_inc(&mut self.next_tooltip_id.0));
-        self.next_frame
-            .tooltip_requests
-            .push(Some(TooltipRequest { id, tooltip }));
+        if !self.is_presentation_only() {
+            self.next_frame
+                .tooltip_requests
+                .push(Some(TooltipRequest { id, tooltip }));
+        }
         id
     }
 
@@ -5343,6 +5487,8 @@ impl Window {
             element_id_stack: self.element_id_stack.clone(),
             text_style_stack: self.text_style_stack.clone(),
             content_mask,
+            paint_transform: self.paint_transform,
+            presentation_context: self.presentation_context.clone(),
             rem_size: self.rem_size(),
             priority,
             element: Some(element),
@@ -5986,6 +6132,13 @@ impl Window {
             .record_painted(&data, frame_index, tile.texture_id, frame_bytes);
 
         let visible_bounds_snapped = self.snap_bounds(visible_bounds);
+        if visible_bounds_snapped.size.width <= ScaledPixels(0.0)
+            || visible_bounds_snapped.size.height <= ScaledPixels(0.0)
+            || tile.bounds.size.width.0 <= 0
+            || tile.bounds.size.height.0 <= 0
+        {
+            return Ok(());
+        }
 
         let sub_tile = if visible_bounds == image_bounds {
             tile
@@ -5994,8 +6147,10 @@ impl Window {
                 (visible_bounds.origin.x - image_bounds.origin.x) / image_bounds.size.width;
             let y_offset_ratio =
                 (visible_bounds.origin.y - image_bounds.origin.y) / image_bounds.size.height;
-            let width_ratio = visible_bounds.size.width / image_bounds.size.width;
-            let height_ratio = visible_bounds.size.height / image_bounds.size.height;
+            let x_end_ratio =
+                (visible_bounds.right() - image_bounds.origin.x) / image_bounds.size.width;
+            let y_end_ratio =
+                (visible_bounds.bottom() - image_bounds.origin.y) / image_bounds.size.height;
 
             let tile_origin_x = tile.bounds.origin.x.0;
             let tile_origin_y = tile.bounds.origin.y.0;
@@ -6004,16 +6159,18 @@ impl Window {
 
             let sub_origin_x = tile_origin_x + (x_offset_ratio * tile_width as f32).round() as i32;
             let sub_origin_y = tile_origin_y + (y_offset_ratio * tile_height as f32).round() as i32;
-            let sub_width = (width_ratio * tile_width as f32).round() as i32;
-            let sub_height = (height_ratio * tile_height as f32).round() as i32;
+            let sub_end_x = tile_origin_x + (x_end_ratio * tile_width as f32).round() as i32;
+            let sub_end_y = tile_origin_y + (y_end_ratio * tile_height as f32).round() as i32;
 
             let max_x = tile_origin_x + tile_width;
             let max_y = tile_origin_y + tile_height;
 
-            let clamped_origin_x = sub_origin_x.clamp(tile_origin_x, max_x);
-            let clamped_origin_y = sub_origin_y.clamp(tile_origin_y, max_y);
-            let clamped_width = sub_width.min(max_x - clamped_origin_x).max(0);
-            let clamped_height = sub_height.min(max_y - clamped_origin_y).max(0);
+            let clamped_origin_x = sub_origin_x.clamp(tile_origin_x, max_x - 1);
+            let clamped_origin_y = sub_origin_y.clamp(tile_origin_y, max_y - 1);
+            let clamped_end_x = sub_end_x.clamp(clamped_origin_x + 1, max_x);
+            let clamped_end_y = sub_end_y.clamp(clamped_origin_y + 1, max_y);
+            let clamped_width = clamped_end_x - clamped_origin_x;
+            let clamped_height = clamped_end_y - clamped_origin_y;
 
             AtlasTile {
                 bounds: Bounds {
@@ -6311,7 +6468,10 @@ impl Window {
             content_mask,
             behavior,
         };
-        self.next_frame.hitboxes.push(hitbox.clone());
+        if !self.is_presentation_only() {
+            self.record_presentation_hitbox(hitbox.id);
+            self.next_frame.hitboxes.push(hitbox.clone());
+        }
         hitbox
     }
 
@@ -6319,6 +6479,9 @@ impl Window {
     ///
     /// This method should only be called as part of the paint phase of element drawing.
     pub fn insert_window_control_hitbox(&mut self, area: WindowControlArea, hitbox: Hitbox) {
+        if self.is_presentation_only() {
+            return;
+        }
         self.invalidator.debug_assert_paint();
         self.next_frame.window_control_hitboxes.push((area, hitbox));
     }
@@ -6328,6 +6491,9 @@ impl Window {
     ///
     /// This method should only be called as part of the paint phase of element drawing.
     pub fn set_key_context(&mut self, context: KeyContext) {
+        if self.is_presentation_only() {
+            return;
+        }
         self.invalidator.debug_assert_paint();
         self.next_frame.dispatch_tree.set_key_context(context);
     }
@@ -6337,6 +6503,9 @@ impl Window {
     ///
     /// This method should only be called as part of the prepaint phase of element drawing.
     pub fn set_focus_handle(&mut self, focus_handle: &FocusHandle, _: &App) {
+        if self.is_presentation_only() {
+            return;
+        }
         self.invalidator.debug_assert_prepaint();
         if focus_handle.is_focused(self) {
             self.next_frame.focus = Some(focus_handle.id);
@@ -6401,6 +6570,9 @@ impl Window {
         input_handler: impl InputHandler,
         cx: &App,
     ) {
+        if self.is_presentation_only() {
+            return;
+        }
         self.invalidator.debug_assert_paint();
 
         if focus_handle.is_focused(self) {
@@ -6462,6 +6634,9 @@ impl Window {
         &mut self,
         mut listener: impl FnMut(&Event, DispatchPhase, &mut Window, &mut App) + 'static,
     ) {
+        if self.is_presentation_only() {
+            return;
+        }
         self.invalidator.debug_assert_paint();
 
         self.next_frame.mouse_listeners.push(Some(Box::new(
@@ -6485,6 +6660,9 @@ impl Window {
         &mut self,
         listener: impl Fn(&Event, DispatchPhase, &mut Window, &mut App) + 'static,
     ) {
+        if self.is_presentation_only() {
+            return;
+        }
         self.invalidator.debug_assert_paint();
 
         self.next_frame.dispatch_tree.on_key_event(Rc::new(
@@ -6506,6 +6684,9 @@ impl Window {
         &mut self,
         listener: impl Fn(&ModifiersChangedEvent, &mut Window, &mut App) + 'static,
     ) {
+        if self.is_presentation_only() {
+            return;
+        }
         self.invalidator.debug_assert_paint();
 
         self.next_frame.dispatch_tree.on_modifiers_changed(Rc::new(
@@ -6978,6 +7159,8 @@ impl Window {
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
         self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
 
+        self.dispatch_pointer_presence(event, cx);
+
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {
             self.reset_cursor_style(cx);
@@ -7026,7 +7209,7 @@ impl Window {
 
         // Auto-release pointer capture on mouse up
         if event.is::<MouseUpEvent>() && self.captured_hitbox.is_some() {
-            self.captured_hitbox = None;
+            self.release_pointer();
         }
 
         // Runs after the listeners so that a drag they start takes effect in this event. Resolving
@@ -7952,6 +8135,9 @@ impl Window {
         action_type: TypeId,
         listener: impl Fn(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static,
     ) {
+        if self.is_presentation_only() {
+            return;
+        }
         self.invalidator.debug_assert_paint();
 
         self.next_frame
@@ -7973,6 +8159,9 @@ impl Window {
         action_type: TypeId,
         listener: impl Fn(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static,
     ) {
+        if self.is_presentation_only() {
+            return;
+        }
         self.invalidator.debug_assert_paint();
 
         if condition {
@@ -8068,6 +8257,13 @@ impl Window {
         self.a11y.is_active()
     }
 
+    /// Whether an element has already published accessibility focus during
+    /// this frame. Late-rendered components must defer a focus transfer if
+    /// another element could otherwise claim focus while building the same tree.
+    pub fn has_reported_a11y_focus(&self) -> bool {
+        self.a11y.is_active() && self.a11y.nodes.has_focus()
+    }
+
     /// Debug representation of the last frame's accessibility information.
     pub fn debug_a11y_tree_json(&self) -> Option<String> {
         self.a11y.debug_tree_json()
@@ -8084,6 +8280,9 @@ impl Window {
         action: accesskit::Action,
         listener: impl FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static,
     ) {
+        if self.is_presentation_only() {
+            return;
+        }
         self.a11y
             .action_listeners
             .entry(node_id)
@@ -9457,11 +9656,11 @@ mod tests {
             [
                 DisplayEvent::Changed {
                     id: DisplayId(2),
-                    changes: DisplayChanges::REFRESH_INTERVAL,
+                    changes: DisplayChanges::REFRESH_INTERVAL
                 },
                 DisplayEvent::Changed {
                     id: DisplayId(1),
-                    changes: DisplayChanges::REFRESH_INTERVAL,
+                    changes: DisplayChanges::REFRESH_INTERVAL
                 },
                 DisplayEvent::Removed(DisplayId(1)),
             ]

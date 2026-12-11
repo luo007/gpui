@@ -3294,6 +3294,24 @@ impl App {
         }
     }
 
+    /// 仅取消类型和归属谓词均匹配的当前拖动，避免关闭一个表面误停其他业务。
+    pub fn stop_active_drag_if<T: 'static>(
+        &mut self,
+        window: &mut Window,
+        owns: impl FnOnce(&T) -> bool,
+    ) -> bool {
+        if self
+            .active_drag
+            .as_ref()
+            .and_then(|drag| drag.value.downcast_ref::<T>())
+            .is_some_and(owns)
+        {
+            self.stop_active_drag(window)
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn hand_active_drag_to_platform(&mut self, source_window: WindowId) -> bool {
         let Some(drag) = self.active_drag.take() else {
             return false;

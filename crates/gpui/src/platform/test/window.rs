@@ -401,6 +401,10 @@ impl TestWindow {
 
 impl PlatformWindow for TestWindow {
     fn a11y_init(&self, callbacks: crate::A11yCallbacks) {
+        if std::env::var_os("TS_TEST_ACCESSKIT").is_some() {
+            // 复用真实适配器的激活回调，离屏绘制也会构建无障碍树。
+            let _ = (callbacks.activation)();
+        }
         self.0.lock().a11y_callbacks = Some(callbacks);
     }
 

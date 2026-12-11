@@ -4,6 +4,7 @@ use crate::events::{
 };
 use crate::ime_mirror::ImeMirror;
 use crate::platform::WebWindowLifecycle;
+use crate::resize_geometry::{ResizeGeometry, resize_geometry};
 use crate::viewport::WebViewport;
 use std::sync::Arc;
 use std::{cell::Cell, cell::RefCell, rc::Rc};
@@ -65,7 +66,7 @@ pub(crate) struct WebWindowInner {
     pub(crate) click_state: RefCell<ClickState>,
     pub(crate) touch_ids: RefCell<TouchIds>,
     pub(crate) pressed_button: Cell<Option<MouseButton>>,
-    pub(crate) last_physical_size: Cell<(u32, u32)>,
+    last_resize_geometry: Cell<Option<ResizeGeometry>>,
     pub(crate) notify_scale: Cell<bool>,
     pub(crate) is_composing: Cell<bool>,
     /// Set while the hidden input is refocused to show or hide the keyboard.
@@ -219,7 +220,7 @@ impl WebWindow {
             click_state: RefCell::new(ClickState::default()),
             touch_ids: RefCell::new(TouchIds::default()),
             pressed_button: Cell::new(None),
-            last_physical_size: Cell::new((0, 0)),
+            last_resize_geometry: Cell::new(None),
             notify_scale: Cell::new(false),
             is_composing: Cell::new(false),
             suppress_focus_status_events: Cell::new(false),
@@ -288,40 +289,36 @@ impl WebWindow {
                 None => return,
             };
 
-            let dpr = inner.browser_window.device_pixel_ratio();
-            let dpr_f32 = dpr as f32;
-
-            let (physical_width, physical_height, logical_width, logical_height) =
-                if inner.has_device_pixel_support {
-                    let size: web_sys::ResizeObserverSize = entry
-                        .device_pixel_content_box_size()
-                        .get(0)
-                        .unchecked_into();
-                    let pw = size.inline_size() as u32;
-                    let ph = size.block_size() as u32;
-                    let lw = pw as f64 / dpr;
-                    let lh = ph as f64 / dpr;
-                    (pw, ph, lw as f32, lh as f32)
-                } else {
-                    // Safari fallback: use contentRect (always CSS px).
-                    let rect = entry.content_rect();
-                    let lw = rect.width() as f32;
-                    let lh = rect.height() as f32;
-                    let pw = (lw as f64 * dpr).round() as u32;
-                    let ph = (lh as f64 * dpr).round() as u32;
-                    (pw, ph, lw, lh)
-                };
-
+            let rect = entry.content_rect();
+            let device_box = if inner.has_device_pixel_support {
+                entry
+                    .device_pixel_content_box_size()
+                    .get(0)
+                    .dyn_into::<web_sys::ResizeObserverSize>()
+                    .ok()
+                    .map(|size| (size.inline_size(), size.block_size()))
+            } else {
+                None
+            };
+            let geometry = resize_geometry(
+                rect.width(),
+                rect.height(),
+                inner.browser_window.device_pixel_ratio(),
+                device_box,
+                inner.state.borrow().max_texture_dimension,
+            );
             let scale_changed = inner.notify_scale.replace(false);
-            let prev = inner.last_physical_size.get();
-            let size_changed = prev != (physical_width, physical_height);
-
-            if !scale_changed && !size_changed {
+            let previous = inner.last_resize_geometry.replace(Some(geometry));
+            if !scale_changed && previous == Some(geometry) {
                 return;
             }
-            inner
-                .last_physical_size
-                .set((physical_width, physical_height));
+            let ResizeGeometry {
+                physical_width,
+                physical_height,
+                logical_width,
+                logical_height,
+                scale_factor: dpr_f32,
+            } = geometry;
 
             // Skip rendering to a zero-size canvas (e.g. display:none).
             if physical_width == 0 || physical_height == 0 {
@@ -338,27 +335,9 @@ impl WebWindow {
                 return;
             }
 
-            let max_texture_dimension = inner.state.borrow().max_texture_dimension;
-            let clamped_width = physical_width.min(max_texture_dimension);
-            let clamped_height = physical_height.min(max_texture_dimension);
-
-            // Recompute the logical size from the clamped physical size so
-            // that scale_factor still maps GPUI's logical bounds exactly onto
-            // the surface; otherwise clamping would silently distort the
-            // effective scale.
-            let (logical_width, logical_height) =
-                if (clamped_width, clamped_height) != (physical_width, physical_height) {
-                    (
-                        (clamped_width as f64 / dpr) as f32,
-                        (clamped_height as f64 / dpr) as f32,
-                    )
-                } else {
-                    (logical_width, logical_height)
-                };
-
             inner
                 .pending_physical_size
-                .set(Some((clamped_width, clamped_height)));
+                .set(Some((physical_width, physical_height)));
 
             {
                 let mut s = inner.state.borrow_mut();

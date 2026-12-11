@@ -496,6 +496,11 @@ impl A11yNodeBuilder {
         id == ROOT_NODE_ID || self.seen_ids.contains(&id)
     }
 
+    /// Returns whether this tree already has a focused node.
+    pub(crate) fn has_focus(&self) -> bool {
+        self.focus.is_some()
+    }
+
     /// Returns whether `id` is the node currently reported as focused.
     pub(crate) fn node_is_focused(&self, id: NodeId) -> bool {
         self.focus == Some(id)

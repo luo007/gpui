@@ -42,6 +42,7 @@ use std::{
 };
 
 use super::ImageCacheProvider;
+mod pointer_presence;
 
 #[cfg(feature = "stacker")]
 type StackSafe<T> = stacksafe::StackSafe<T>;
@@ -704,6 +705,36 @@ impl Interactivity {
             "calling on_hover more than once on the same element is not supported"
         );
         self.hover_listener = Some(Box::new(listener));
+    }
+
+    /// 在已注册的悬浮监听之后添加观察；共用原命中和悬浮状态，不覆盖工具提示。
+    pub fn observe_hover(&mut self, observer: impl Fn(&bool, &mut Window, &mut App) + 'static)
+    where
+        Self: Sized,
+    {
+        let previous = self.hover_listener.take();
+        self.hover_listener = Some(Box::new(move |inside, window, cx| {
+            if let Some(previous) = &previous {
+                previous(inside, window, cx);
+            }
+            observer(inside, window, cx);
+        }));
+    }
+
+    /// 观察指针对该元素唯一命中区域的实际存在，不受按住状态或输入模态影响。
+    /// 需要元素ID保存跨帧状态；遮挡、活动拖放和离开窗口均视为不在区域内。
+    /// 该观察不改变业务悬浮、工具提示或事件传播，重复注册按原顺序组合。
+    pub fn observe_pointer_presence(
+        &mut self,
+        observer: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    ) {
+        let previous = self.pointer_presence_observer.take();
+        self.pointer_presence_observer = Some(Box::new(move |inside, window, cx| {
+            if let Some(previous) = &previous {
+                previous(inside, window, cx);
+            }
+            observer(inside, window, cx);
+        }));
     }
 
     /// Sets how [`Self::on_hover`] responds to key presses while the mouse is stationary.
@@ -2282,6 +2313,7 @@ pub struct Interactivity {
     pub(crate) drag_listener: Option<DragListener>,
     pub(crate) hover_listener: Option<Box<dyn Fn(&bool, &mut Window, &mut App)>>,
     pub(crate) hover_listener_mode: HoverListenerMode,
+    pub(crate) pointer_presence_observer: Option<Box<dyn Fn(&bool, &mut Window, &mut App)>>,
     pub(crate) tooltip_builder: Option<TooltipBuilder>,
     pub(crate) tooltip_show_delay: Option<Duration>,
     pub(crate) window_control: Option<WindowControlArea>,
@@ -2336,6 +2368,15 @@ impl Interactivity {
             |element_state, window| {
                 let mut element_state =
                     element_state.map(|element_state| element_state.unwrap_or_default());
+
+                if let Some(state) = element_state.as_mut() {
+                    if window.is_presentation_only()
+                        || state.presentation_input_epochs != *window.presentation_input_epochs()
+                    {
+                        state.cancel_presentation_input();
+                    }
+                    state.presentation_input_epochs = window.presentation_input_epochs().clone();
+                }
 
                 if let Some(element_state) = element_state.as_ref()
                     && cx.has_active_drag()
@@ -2426,7 +2467,7 @@ impl Interactivity {
         if let Some(focus_handle) = self.tracked_focus_handle.as_ref() {
             window.set_focus_handle(focus_handle, cx);
 
-            if window.a11y.is_active() {
+            if !window.is_presentation_only() && window.a11y.is_active() {
                 if let Some(global_id) = global_id {
                     let node_id = global_id.accesskit_node_id();
                     window.a11y.set_focusable(node_id, focus_handle.id);
@@ -2444,7 +2485,10 @@ impl Interactivity {
             }
         }
 
-        if self.report_active_descendant_focus && window.a11y.is_active() {
+        if !window.is_presentation_only()
+            && self.report_active_descendant_focus
+            && window.a11y.is_active()
+        {
             if let Some(global_id) = global_id {
                 window
                     .a11y
@@ -2529,6 +2573,7 @@ impl Interactivity {
             || self.hover_style.is_some()
             || self.group_hover_style.is_some()
             || self.hover_listener.is_some()
+            || self.pointer_presence_observer.is_some()
             || !self.mouse_up_listeners.is_empty()
             || !self.mouse_pressure_listeners.is_empty()
             || !self.mouse_down_listeners.is_empty()
@@ -2681,7 +2726,9 @@ impl Interactivity {
                                         // every item, and `focus_next` from a container would jump
                                         // to the first item in the whole window instead of its own.
                                         if let Some(focus_handle) = &self.tracked_focus_handle {
-                                            window.next_frame.tab_stops.insert(focus_handle);
+                                            if !window.is_presentation_only() {
+                                                window.next_frame.tab_stops.insert(focus_handle);
+                                            }
                                         }
                                         if let Some(hitbox) = hitbox {
                                             #[cfg(debug_assertions)]
@@ -2721,7 +2768,8 @@ impl Interactivity {
 
                                         self.paint_keyboard_listeners(window, cx);
 
-                                        if window.a11y.is_active() {
+                                        if !window.is_presentation_only() && window.a11y.is_active()
+                                        {
                                             if let Some(global_id) = global_id {
                                                 if !self.a11y_action_listeners.is_empty() {
                                                     let node_id = global_id.accesskit_node_id();
@@ -3130,6 +3178,7 @@ impl Interactivity {
                                     })
                                         as ExternalDragPayloadSource
                                 });
+                            window.record_presentation_drag(hitbox.id, drag.entity_id());
                             cx.active_drag = Some(AnyDrag {
                                 view: drag,
                                 value: listener.value,
@@ -3259,6 +3308,10 @@ impl Interactivity {
                         }
                     }
                 });
+            }
+
+            if let Some(observer) = self.pointer_presence_observer.take() {
+                pointer_presence::register(observer, hitbox, element_state, window, cx);
             }
 
             if let Some(hover_listener) = self.hover_listener.take() {
@@ -3744,10 +3797,12 @@ impl Interactivity {
 /// and scroll offsets.
 #[derive(Default)]
 pub struct InteractiveElementState {
+    presentation_input_epochs: smallvec::SmallVec<[(GlobalElementId, u64); 2]>,
     pub(crate) focus_handle: Option<FocusHandle>,
     pub(crate) clicked_state: Option<Rc<RefCell<ElementClickedState>>>,
     pub(crate) hover_state: Option<Rc<RefCell<ElementHoverState>>>,
     pub(crate) hover_listener_state: Option<Rc<RefCell<bool>>>,
+    pub(crate) pointer_presence_state: Option<Rc<RefCell<pointer_presence::State>>>,
     pub(crate) pending_mouse_down: Option<Rc<RefCell<Option<MouseDownEvent>>>>,
     /// Set to the window's [`focus_generation`](crate::Window::focus_generation)
     /// when an Enter/Space keydown is received while this element is focused,
@@ -3764,6 +3819,33 @@ pub struct InteractiveElementState {
     /// or visible tooltip is still hovered after the element has moved.
     tooltip_source_bounds: Option<Rc<Cell<Bounds<Pixels>>>>,
     long_press_tooltip_active: Option<Rc<Cell<bool>>>,
+}
+
+impl InteractiveElementState {
+    fn cancel_presentation_input(&mut self) {
+        // 保留业务实体、焦点句柄和滚动位置，但旧按下序列不能跨关闭边界提交。
+        if let Some(pending) = &self.pending_mouse_down {
+            pending.borrow_mut().take();
+        }
+        if let Some(pending) = &self.pending_keyboard_down {
+            pending.borrow_mut().take();
+        }
+        if let Some(clicked) = &self.clicked_state {
+            *clicked.borrow_mut() = ElementClickedState::default();
+        }
+        if let Some(hover) = &self.hover_state {
+            *hover.borrow_mut() = ElementHoverState::default();
+        }
+        if let Some(hover) = &self.hover_listener_state {
+            *hover.borrow_mut() = false;
+        }
+        if let Some(tooltip) = &self.active_tooltip {
+            tooltip.borrow_mut().take();
+        }
+        if let Some(active) = &self.long_press_tooltip_active {
+            active.set(false);
+        }
+    }
 }
 
 /// Whether or not the element or a group that contains it is clicked by the mouse.

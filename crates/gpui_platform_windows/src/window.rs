@@ -38,6 +38,14 @@ pub(crate) struct WindowsWindow {
     inner: Rc<WindowsWindowInner>,
 }
 
+thread_local! { static WINDOW_CALLBACK_REGISTRY: RefCell<std::collections::HashMap<WindowId, Weak<WindowsWindowInner>>> = RefCell::new(std::collections::HashMap::new()); }
+pub fn retire_window_callbacks(handle: AnyWindowHandle) {
+    let window =
+        WINDOW_CALLBACK_REGISTRY.with(|registry| registry.borrow_mut().remove(&handle.window_id()));
+    if let Some(window) = window.and_then(|window| window.upgrade()) {
+        window.state.callbacks.retire();
+    }
+}
 impl std::ops::Deref for WindowsWindow {
     type Target = WindowsWindowInner;
 
@@ -93,6 +101,7 @@ pub struct WindowsWindowState {
     pending_show: Cell<Option<SHOW_WINDOW_CMD>>,
     hwnd: HWND,
     pub(crate) a11y: RefCell<Option<A11yState>>,
+    pub(crate) touch_state: RefCell<WindowsTouchState>,
     pub mouse_position: Cell<Point<Pixels>>,
     /// The `CF_HDROP` data of a drag that `start_external_drag` accepted, waiting for
     /// `WM_GPUI_START_EXTERNAL_DRAG` to start the OS drag outside of GPUI's update.
@@ -205,6 +214,7 @@ impl WindowsWindowState {
             draw_coordinator,
             direct_manipulation,
             a11y: RefCell::new(None),
+            touch_state: RefCell::new(WindowsTouchState::default()),
             mouse_position: Cell::new(Point::default()),
             pending_external_drag: RefCell::new(None),
         })
@@ -385,12 +395,16 @@ impl WindowsWindowInner {
         let Some(show) = self.state.pending_show.take() else {
             return;
         };
-        if let Some(mut request_frame) = self.state.callbacks.request_frame.take() {
-            request_frame(RequestFrameOptions {
+        let callbacks = &self.state.callbacks;
+        callbacks.notify(
+            &callbacks.request_frame,
+            RequestFrameOptions {
                 require_presentation: true,
                 ..Default::default()
-            });
-            self.state.callbacks.request_frame.set(Some(request_frame));
+            },
+        );
+        if callbacks.closed.get() {
+            return;
         }
         unsafe {
             let _ = ShowWindow(self.hwnd, show);
@@ -404,6 +418,7 @@ impl WindowsWindowInner {
 
 #[derive(Default)]
 pub(crate) struct Callbacks {
+    pub(crate) closed: Cell<bool>,
     pub(crate) request_frame: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
     pub(crate) input: Cell<Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>>,
     pub(crate) active_status_change: Cell<Option<Box<dyn FnMut(bool)>>>,
@@ -414,9 +429,49 @@ pub(crate) struct Callbacks {
     pub(crate) display_changed: Cell<Option<Box<dyn FnMut()>>>,
     pub(crate) should_close: Cell<Option<Box<dyn FnMut() -> bool>>>,
     pub(crate) close: Cell<Option<Box<dyn FnOnce()>>>,
-    pub(crate) hit_test_window_control: Cell<Option<Box<dyn FnMut() -> Option<WindowControlArea>>>>,
+    pub(crate) hit_test_window_control:
+        Cell<Option<Box<dyn FnMut(Option<Point<Pixels>>) -> Option<WindowControlArea>>>>,
     pub(crate) appearance_changed: Cell<Option<Box<dyn FnMut()>>>,
 }
+
+impl Callbacks {
+    fn retire(&self) {
+        self.closed.set(true);
+        self.active_status_change.take();
+        self.visibility_change.take();
+        self.hovered_status_change.take();
+    }
+
+    fn notify<T: Copy>(&self, slot: &Cell<Option<Box<dyn FnMut(T)>>>, value: T) {
+        if self.closed.get() {
+            slot.take();
+            return;
+        }
+        if let Some(mut callback) = slot.take() {
+            callback(value);
+            // 回调可能关闭窗口，此时不能重新登记已撤销的回调。
+            if !self.closed.get() {
+                slot.set(Some(callback));
+            }
+        }
+    }
+
+    pub(crate) fn notify_hovered(&self, hovered: bool) {
+        self.notify(&self.hovered_status_change, hovered);
+    }
+
+    pub(crate) fn notify_active(&self, active: bool) {
+        self.notify(&self.active_status_change, active);
+    }
+
+    pub(crate) fn notify_visibility(&self, visibility: WindowVisibility) {
+        self.notify(&self.visibility_change, visibility);
+    }
+}
+
+#[cfg(test)]
+#[path = "window_callbacks_tests.rs"]
+mod callbacks_tests;
 
 struct WindowCreateContext {
     inner: Option<Result<Rc<WindowsWindowInner>>>,
@@ -643,6 +698,11 @@ impl WindowsWindow {
                 .detach();
         }
 
+        WINDOW_CALLBACK_REGISTRY.with(|registry| {
+            registry
+                .borrow_mut()
+                .insert(this.handle.window_id(), Rc::downgrade(&this));
+        });
         Ok(Self { inner: this })
     }
 }
@@ -665,6 +725,7 @@ impl rwh::HasDisplayHandle for WindowsWindow {
 
 impl Drop for WindowsWindow {
     fn drop(&mut self) {
+        retire_window_callbacks(self.inner.handle);
         if self.inner.destroyed.get() {
             return;
         }
@@ -754,16 +815,19 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
-        let scale_factor = self.scale_factor();
-        let point = unsafe {
-            let mut point: POINT = std::mem::zeroed();
-            GetCursorPos(&mut point)
-                .context("unable to get cursor position")
-                .log_err();
-            ScreenToClient(self.inner.hwnd, &mut point).ok().log_err();
-            point
-        };
-        logical_point(point.x as f32, point.y as f32, scale_factor)
+        let mut point = POINT::default();
+        if let Err(error) = unsafe { GetCursorPos(&mut point) } {
+            // 无法读取当前输入桌面时，保留窗口最后收到的逻辑坐标。
+            if error.code() != ERROR_ACCESS_DENIED.to_hresult() {
+                log::error!("unable to get cursor position: {error}");
+            }
+            return self.state.mouse_position.get();
+        }
+        if let Err(error) = unsafe { ScreenToClient(self.inner.hwnd, &mut point) }.ok() {
+            log::error!("unable to convert cursor position: {error}");
+            return self.state.mouse_position.get();
+        }
+        logical_point(point.x as f32, point.y as f32, self.scale_factor())
     }
 
     fn modifiers(&self) -> Modifiers {
@@ -1095,7 +1159,17 @@ impl PlatformWindow for WindowsWindow {
         self.state.callbacks.close.set(Some(callback));
     }
 
-    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
+    fn on_hit_test_window_control(
+        &self,
+        mut callback: Box<dyn FnMut() -> Option<WindowControlArea>>,
+    ) {
+        self.on_hit_test_window_control_at(Box::new(move |_| callback()));
+    }
+
+    fn on_hit_test_window_control_at(
+        &self,
+        callback: Box<dyn FnMut(Option<Point<Pixels>>) -> Option<WindowControlArea>>,
+    ) {
         self.inner
             .state
             .callbacks
