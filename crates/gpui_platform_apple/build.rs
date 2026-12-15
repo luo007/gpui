@@ -300,14 +300,14 @@ fn generate_shader_bindings(crate_dir: &Path, out_dir: &Path) -> PathBuf {
 /// Returns the source directory of the `gpui` package that Cargo resolved,
 /// including one replaced with `[patch]`.
 ///
-/// `gpui` declares `links = "gpui"`, and its build script passes its
+/// `gpui` declares `links = "gpui_cds"`, and its build script passes its
 /// manifest directory as `root` metadata, which Cargo exposes here as
-/// `DEP_GPUI_ROOT`. A build script must not run `cargo metadata` instead:
+/// `DEP_GPUI_CDS_ROOT`. A build script must not run `cargo metadata` instead:
 /// the outer Cargo holds the package cache lock that the nested command
 /// waits for.
 fn find_gpui_crate_dir() -> PathBuf {
-    println!("cargo::rerun-if-env-changed=DEP_GPUI_ROOT");
-    let root = env::var_os("DEP_GPUI_ROOT")
+    println!("cargo::rerun-if-env-changed=DEP_GPUI_CDS_ROOT");
+    let root = env::var_os("DEP_GPUI_CDS_ROOT")
         .expect("gpui's build script passes its source directory as `root` metadata");
     PathBuf::from(root)
 }
