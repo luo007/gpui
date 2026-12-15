@@ -266,6 +266,15 @@ impl TestAppContext {
         &self.foreground_executor
     }
 
+    /// 在首次绘制前安装测试资源，让 SVG 走与应用相同的加载路径。
+    pub fn set_asset_source(&mut self, source: impl crate::AssetSource) {
+        let source: Arc<dyn crate::AssetSource> = Arc::new(source);
+        self.update(|app| {
+            app.svg_renderer = crate::SvgRenderer::new(source.clone(), app.text_system.clone());
+            app.asset_source = source;
+        });
+    }
+
     /// Gives you an `&mut App` for the duration of the closure
     pub fn update<R>(&self, f: impl FnOnce(&mut App) -> R) -> R {
         let mut cx = self.app.borrow_mut();
