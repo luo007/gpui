@@ -108,21 +108,21 @@ impl Default for ScaledPaintTransform {
     }
 }
 impl ScaledPaintTransform {
-    pub fn is_finite(self) -> bool {
+    pub(crate) fn is_finite(self) -> bool {
         [self.scale, self.offset.x.0, self.offset.y.0]
             .iter()
             .all(|v| v.is_finite())
     }
-    pub fn compose(self, child: Self) -> Self {
+    pub(crate) fn compose(self, child: Self) -> Self {
         Self {
             scale: self.scale * child.scale,
             offset: self.offset + child.offset * self.scale,
         }
     }
-    pub fn point(self, p: Point<ScaledPixels>) -> Point<ScaledPixels> {
+    pub(crate) fn point(self, p: Point<ScaledPixels>) -> Point<ScaledPixels> {
         p * self.scale + self.offset
     }
-    pub fn bounds(self, b: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+    pub(crate) fn bounds(self, b: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
         if self == Self::default() {
             return b;
         }
@@ -131,7 +131,7 @@ impl ScaledPaintTransform {
             size: size(b.size.width * self.scale, b.size.height * self.scale),
         }
     }
-    pub fn matrix(self) -> crate::TransformationMatrix {
+    pub(crate) fn matrix(self) -> crate::TransformationMatrix {
         crate::TransformationMatrix {
             rotation_scale: [[self.scale, 0.], [0., self.scale]],
             translation: [self.offset.x.0, self.offset.y.0],

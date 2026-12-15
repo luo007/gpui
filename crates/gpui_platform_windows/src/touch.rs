@@ -66,6 +66,7 @@ impl WindowsTouchState {
                 phase: TouchPhase::Started,
                 position,
                 predicted_position: None,
+                timestamp: None,
                 force,
             }));
         } else if self.active.len() == 2 && self.pinch.is_none() {
@@ -76,6 +77,7 @@ impl WindowsTouchState {
                     phase: TouchPhase::Cancelled,
                     position: first.position,
                     predicted_position: None,
+                    timestamp: None,
                     force: None,
                 }));
                 first.suppressed_after_pinch = true;
@@ -161,6 +163,7 @@ impl WindowsTouchState {
                 phase: TouchPhase::Moved,
                 position,
                 predicted_position: None,
+                timestamp: None,
                 force,
             })];
         }
@@ -210,6 +213,7 @@ impl WindowsTouchState {
                 phase: TouchPhase::Cancelled,
                 position: first.position,
                 predicted_position: None,
+                timestamp: None,
                 force: None,
             }));
         }
@@ -256,6 +260,7 @@ impl WindowsTouchState {
                 phase: touch_phase,
                 position,
                 predicted_position: None,
+                timestamp: None,
                 force: (touch_phase == TouchPhase::Ended)
                     .then_some(force)
                     .flatten(),
